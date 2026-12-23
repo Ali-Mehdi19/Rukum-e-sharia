@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from core.auth import hash_password, validate_registration_input, verify_password
 from core.khums_engine import KHUMS_CATEGORIES, calculate_khums_summary
 from core.maraji import MARAJI_LIST, get_marja
 from core.zakat_engine import (
@@ -147,13 +148,30 @@ class TestZakatEngine(unittest.TestCase):
 
 
 class TestDatabase(unittest.TestCase):
-    def test_sqlite_crud(self) -> None:
+    def test_sqlite_crud_and_user_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "test.db")
-            profiles = db.list_profiles()
-            self.assertEqual(len(profiles), 1)
-            self.assertEqual(profiles[0]["currency"], "Rs.")
-            pid = profiles[0]["id"]
+            u1 = db.register_user("userone", "u1@example.com", "User One", "secret123")
+            u2 = db.register_user("usertwo", "u2@example.com", "User Two", "secret456")
+
+            with self.assertRaises(ValueError):
+                db.register_user("userone", "other@example.com", "Dup", "secret123")
+
+            self.assertIsNotNone(db.authenticate_user("userone", "secret123"))
+            self.assertIsNotNone(db.authenticate_user("u1@example.com", "secret123"))
+            self.assertIsNone(db.authenticate_user("userone", "wrongpass"))
+
+            self.assertTrue(db.update_user_password(u1["id"], "secret123", "newpass123"))
+            self.assertIsNotNone(db.authenticate_user("userone", "newpass123"))
+
+            p1 = db.list_profiles(user_id=u1["id"])
+            p2 = db.list_profiles(user_id=u2["id"])
+            self.assertEqual(len(p1), 1)
+            self.assertEqual(len(p2), 1)
+            self.assertNotEqual(p1[0]["id"], p2[0]["id"])
+            self.assertEqual(p1[0]["currency"], "Rs.")
+
+            pid = p1[0]["id"]
             years = db.list_khums_years(pid)
             self.assertEqual(len(years), 1)
             yid = years[0]["id"]
@@ -184,6 +202,17 @@ class TestDatabase(unittest.TestCase):
             self.assertEqual(items[0]["amount"], 5000.0)
             db.delete_khums_item(iid)
             self.assertEqual(len(db.list_khums_items(yid)), 0)
+
+
+class TestAuthHelpers(unittest.TestCase):
+    def test_hash_and_validation(self) -> None:
+        h, s = hash_password("mypassword")
+        self.assertTrue(verify_password("mypassword", h, s))
+        self.assertFalse(verify_password("other", h, s))
+        self.assertIsNotNone(validate_registration_input("ab", "a@b.com", "Name", "123456", "123456"))
+        self.assertIsNotNone(validate_registration_input("validuser", "badmail", "Name", "123456", "123456"))
+        self.assertIsNotNone(validate_registration_input("validuser", "a@b.com", "Name", "123456", "654321"))
+        self.assertIsNone(validate_registration_input("validuser", "a@b.com", "Ali Mehdi", "123456", "123456"))
 
 
 if __name__ == "__main__":

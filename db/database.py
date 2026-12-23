@@ -9,6 +9,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
+from core.auth import hash_password, verify_password
+
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "rukum_sharia.db"
 
@@ -20,7 +22,6 @@ class Database:
         self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_schema()
-        self.ensure_default_profile()
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -40,14 +41,26 @@ class Database:
         with self.connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    email TEXT NOT NULL UNIQUE,
+                    full_name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS profiles (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER,
                     name TEXT NOT NULL,
                     marja_id TEXT NOT NULL DEFAULT 'sistani',
                     currency TEXT NOT NULL DEFAULT 'Rs.',
                     is_sayyid INTEGER NOT NULL DEFAULT 0,
                     khums_day_label TEXT NOT NULL DEFAULT '1st Muharram / Custom',
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS khums_years (
@@ -131,6 +144,102 @@ class Database:
                 );
                 """
             )
+            cols = [r["name"] for r in conn.execute("PRAGMA table_info(profiles)").fetchall()]
+            if "user_id" not in cols:
+                conn.execute("ALTER TABLE profiles ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+
+    # ---------------- Users & Authentication ----------------
+    def register_user(
+        self,
+        username: str,
+        email: str,
+        full_name: str,
+        password: str,
+    ) -> Dict[str, Any]:
+        uname = username.strip().lower()
+        mail = email.strip().lower()
+        fname = full_name.strip()
+        pw_hash, salt = hash_password(password)
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT id, username, email FROM users WHERE username = ? OR email = ?",
+                (uname, mail),
+            ).fetchone()
+            if existing:
+                if existing["username"] == uname:
+                    raise ValueError("Username is already taken.")
+                raise ValueError("Email is already registered.")
+            cur = conn.execute(
+                """
+                INSERT INTO users (username, email, full_name, password_hash, salt, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (uname, mail, fname, pw_hash, salt, now),
+            )
+            user_id = int(cur.lastrowid)
+        self.ensure_user_default_profile(user_id)
+        user = self.get_user(user_id)
+        assert user is not None
+        return user
+
+    def authenticate_user(self, username_or_email: str, password: str) -> Optional[Dict[str, Any]]:
+        ident = username_or_email.strip().lower()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = ? OR email = ?",
+                (ident, ident),
+            ).fetchone()
+            if not row:
+                return None
+            if not verify_password(password, row["password_hash"], row["salt"]):
+                return None
+            user = dict(row)
+            user.pop("password_hash", None)
+            user.pop("salt", None)
+            return user
+
+    def get_user(self, user_id: int) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id, username, email, full_name, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_user_password(self, user_id: int, current_password: str, new_password: str) -> bool:
+        with self.connect() as conn:
+            row = conn.execute("SELECT password_hash, salt FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row or not verify_password(current_password, row["password_hash"], row["salt"]):
+                return False
+            new_hash, new_salt = hash_password(new_password)
+            conn.execute(
+                "UPDATE users SET password_hash = ?, salt = ? WHERE id = ?",
+                (new_hash, new_salt, user_id),
+            )
+            return True
+
+    def ensure_user_default_profile(self, user_id: int) -> None:
+        profiles = self.list_profiles(user_id=user_id)
+        if not profiles:
+            pid = self.create_profile(
+                name="Primary Household",
+                marja_id="sistani",
+                currency="Rs.",
+                is_sayyid=False,
+                khums_day_label="1st of Muharram / Annual Cycle",
+                user_id=user_id,
+            )
+            today = date.today()
+            self.create_khums_year(
+                profile_id=pid,
+                year_label=f"Khums Year {today.year}",
+                start_date=f"{today.year}-01-01",
+                end_date=f"{today.year}-12-31",
+                calendar_type="Gregorian",
+                cleared_capital_carryover=0.0,
+                notes="Initial Khums calculation cycle",
+            )
 
     def ensure_default_profile(self) -> None:
         profiles = self.list_profiles()
@@ -156,9 +265,15 @@ class Database:
             )
 
     # ---------------- Profiles ----------------
-    def list_profiles(self) -> List[Dict[str, Any]]:
+    def list_profiles(self, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM profiles ORDER BY id ASC").fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM profiles WHERE user_id = ? ORDER BY id ASC",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM profiles ORDER BY id ASC").fetchall()
             return [dict(r) for r in rows]
 
     def get_profile(self, profile_id: int) -> Optional[Dict[str, Any]]:
@@ -173,15 +288,16 @@ class Database:
         currency: str = "Rs.",
         is_sayyid: bool = False,
         khums_day_label: str = "Annual Cycle",
+        user_id: Optional[int] = None,
     ) -> int:
         now = datetime.now(timezone.utc).isoformat()
         with self.connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO profiles (name, marja_id, currency, is_sayyid, khums_day_label, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO profiles (user_id, name, marja_id, currency, is_sayyid, khums_day_label, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name.strip(), marja_id, currency, int(is_sayyid), khums_day_label, now),
+                (user_id, name.strip(), marja_id, currency, int(is_sayyid), khums_day_label, now),
             )
             return int(cur.lastrowid)
 
