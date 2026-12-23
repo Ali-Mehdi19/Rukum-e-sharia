@@ -17,6 +17,7 @@ from core.khums_engine import (
 )
 from core.maraji import MARAJI_LIST
 from db.database import Database
+from ui.fiqh_tools_view import render_fiqh_tools_tab
 
 
 def render_khums_view(
@@ -85,13 +86,14 @@ def render_khums_view(
     k5.metric("Total Paid", f"{currency} {summary.total_paid:,.2f}")
     k6.metric("Remaining Due", f"{currency} {summary.remaining_balance:,.2f}")
 
-    tab_ledger, tab_special, tab_payments, tab_compare, tab_years = st.tabs(
+    tab_ledger, tab_special, tab_payments, tab_compare, tab_years, tab_tools = st.tabs(
         [
             "Surplus & Assets Ledger",
             "7 Khums Categories (Special)",
             "Payments & Wakil Receipts",
             "Maraji Impact Comparison",
             "Khums Year & Ra's al-Mal",
+            "Fiqh Wizards & Statement",
         ]
     )
 
@@ -491,3 +493,7 @@ def render_khums_view(
                         )
                         st.success("New Khums year created.")
                         st.rerun()
+
+    # ---------------- TAB 6: FIQH WIZARDS & STATEMENT ----------------
+    with tab_tools:
+        render_fiqh_tools_tab(db=db, profile=profile, active_year=active_year, summary=summary)

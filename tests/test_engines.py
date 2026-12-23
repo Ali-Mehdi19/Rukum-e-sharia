@@ -9,6 +9,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.auth import hash_password, validate_registration_input, verify_password
+from core.fiqh_tools import (
+    calculate_dastgardan_schedule,
+    calculate_first_time_catchup,
+    evaluate_mixed_wealth_ruling,
+    generate_annual_statement_html,
+)
 from core.khums_engine import KHUMS_CATEGORIES, calculate_khums_summary
 from core.maraji import MARAJI_LIST, get_marja
 from core.zakat_engine import (
@@ -213,6 +219,38 @@ class TestAuthHelpers(unittest.TestCase):
         self.assertIsNotNone(validate_registration_input("validuser", "badmail", "Name", "123456", "123456"))
         self.assertIsNotNone(validate_registration_input("validuser", "a@b.com", "Name", "123456", "654321"))
         self.assertIsNone(validate_registration_input("validuser", "a@b.com", "Ali Mehdi", "123456", "123456"))
+
+
+class TestFiqhTools(unittest.TestCase):
+    def test_mixed_wealth_and_dastgardan_and_catchup_and_html(self) -> None:
+        r_khums = evaluate_mixed_wealth_ruling(False, False, 10000.0, 0.0)
+        self.assertEqual(r_khums.khums_due, 2000.0)
+        r_radd = evaluate_mixed_wealth_ruling(True, False, 10000.0, 1500.0)
+        self.assertEqual(r_radd.radd_al_mazalim_due, 1500.0)
+        r_owner = evaluate_mixed_wealth_ruling(True, True, 10000.0, 800.0)
+        self.assertEqual(r_owner.return_to_owner_due, 800.0)
+
+        dg = calculate_dastgardan_schedule(12000.0, 2000.0, 10)
+        self.assertEqual(dg["financed_balance"], 10000.0)
+        self.assertEqual(dg["monthly_installment"], 1000.0)
+        self.assertEqual(dg["monthly_sahm_imam"], 500.0)
+
+        cu_ess = calculate_first_time_catchup(50000.0, 90000.0, True, True)
+        self.assertEqual(cu_ess["khums_due"], 10000.0)
+        cu_surplus = calculate_first_time_catchup(50000.0, 90000.0, False, True)
+        self.assertEqual(cu_surplus["khums_due"], 18000.0)
+
+        summary = calculate_khums_summary([], [], "sistani")
+        html_out = generate_annual_statement_html(
+            user={"full_name": "Ali Mehdi", "username": "alimehdi19"},
+            profile={"name": "Primary", "currency": "Rs."},
+            active_year={"year_label": "2026", "start_date": "2026-01-01", "end_date": "2026-12-31"},
+            summary=summary,
+            zakat_records=[],
+            zakat_payments=[],
+        )
+        self.assertIn("Annual Khums & Zakat Statement", html_out)
+        self.assertIn("Rs.", html_out)
 
 
 if __name__ == "__main__":
